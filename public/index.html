@@ -148,6 +148,11 @@
   .empty{color:var(--muted);text-align:center;padding:28px;font-size:13px;}
 
   .badge{display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:99px;font-size:11px;font-weight:600;}
+  .products-panel{padding-left:10px;padding-right:10px;}
+  .products-panel th,.products-panel td{padding-left:6px;padding-right:6px;}
+  .products-panel td.num{white-space:nowrap;}
+  .products-panel .row-actions{flex-wrap:wrap;width:132px;gap:2px 6px;}
+  .products-panel .row-actions .icon-btn{white-space:nowrap;padding:3px 4px;}
   .badge-good{background:rgba(12,163,12,0.12);color:#086b08;}
   .badge-warning{background:rgba(250,178,25,0.18);color:#8a5b00;}
   .badge-critical{background:rgba(208,59,59,0.12);color:var(--critical);}
@@ -265,7 +270,7 @@ let DB = {
 };
 
 let state = { view:'dashboard', search:'', editingInvoiceId:null, dismissedBanner:false, stats:{ dateFrom:'', dateTo:'', category:'', productId:'', brand:'', priceMin:'', priceMax:'' },
-  productsSort:{ field:null, dir:null }, stockValueFilter:null, openDropdown:null, productsType:'', movType:'', productsFrasco:'' };
+  productsSort:{ field:null, dir:null }, stockValueFilter:null, openDropdown:null, productsType:'', movType:'', productsFrasco:'', productsNoBuy:'' };
 
 /* ===================== HELPERS ===================== */
 function uid(prefix){ return prefix + '_' + Date.now().toString(36) + Math.random().toString(36).slice(2,7); }
@@ -416,6 +421,12 @@ function applyProductSort(list, sortState){
     let cmp;
     if(sortState.field==='name') cmp = a.name.localeCompare(b.name,'es',{sensitivity:'base'});
     else if(sortState.field==='cost') cmp = a.cost-b.cost;
+    else if(sortState.field==='margin'){
+      // Los artículos sin margen calculable (falta coste o precio mayorista) van siempre al final
+      const ma = wholesaleMarginPct(a), mb = wholesaleMarginPct(b);
+      if(ma===null || mb===null) return ma===mb ? 0 : (ma===null ? 1 : -1);
+      cmp = ma-mb;
+    }
     else cmp = a.stock-b.stock;
     return sortState.dir==='desc' ? -cmp : cmp;
   });
@@ -434,6 +445,8 @@ function sortDropdownHtml(id, current, includeCost){
         ${opt('stock','desc','Stock (mayor a menor)')}
         ${includeCost ? opt('cost','asc','Precio de coste (menor a mayor)') : ''}
         ${includeCost ? opt('cost','desc','Precio de coste (mayor a menor)') : ''}
+        ${includeCost ? opt('margin','asc','Margen % (menor a mayor)') : ''}
+        ${includeCost ? opt('margin','desc','Margen % (mayor a menor)') : ''}
         <div class="dd-item dd-reset" data-sort-clear="${id}">Quitar orden</div>
       </div>
     </div>`;
@@ -935,6 +948,7 @@ function filteredSortedProducts(){
   let list = DB.products.filter(p=> matchesSearch(p.name+' '+p.sku+' '+eansText(p)+' '+p.category+' '+(p.brand||'')+' '+(p.talla||'')+' '+(p.color||'')+' '+productTypeOf(p), state.search));
   if(state.productsType) list = list.filter(p=>typeMatches(p, state.productsType));
   if(state.productsFrasco) list = list.filter(p=> isMinitalla(p) && (state.productsFrasco==='si' ? hasFrasco(p) : !hasFrasco(p)));
+  if(state.productsNoBuy) list = list.filter(p=> state.productsNoBuy==='solo' ? isNoBuy(p) : !isNoBuy(p));
   if(state.stockValueFilter!==null) list = list.filter(p=>state.stockValueFilter.includes(p.stock));
   list = applyProductSort(list, state.productsSort);
   return list;
@@ -965,8 +979,11 @@ function renderProducts(){
       <td class="num">${fmtMoney(p.cost)}</td>
       <td class="num">${fmtMoney(p.price)}</td>
       <td class="num">${fmtMoney(p.priceWholesale||0)}</td>
+      <td class="num">${marginCellHtml(p)}</td>
       <td class="num">${marketCell}</td>
+      <td class="num">${shopCellHtml(p)}</td>
       <td><span class="badge ${st.cls}">${st.label}</span></td>
+      <td>${noBuyBadgeHtml(p)}</td>
       <td><div class="row-actions">
         <button class="icon-btn" data-quick-in="${p.id}" title="Registrar entrada">+ Entrada</button>
         <button class="icon-btn" data-quick-out="${p.id}" title="Registrar salida">− Salida</button>
@@ -975,12 +992,12 @@ function renderProducts(){
         <button class="icon-btn" data-del-product="${p.id}">Eliminar</button>
       </div></td>
     </tr>`;
-  }).join('') : `<tr><td colspan="15" class="empty">Sin artículos que coincidan con la búsqueda o el filtro</td></tr>`;
+  }).join('') : `<tr><td colspan="18" class="empty">Sin artículos que coincidan con la búsqueda o el filtro</td></tr>`;
 
   const sumUnits = list.reduce((a,p)=>a+(Number(p.stock)||0),0);
   const sumCost = list.reduce((a,p)=>a+(Number(p.stock)||0)*(Number(p.cost)||0),0);
   const sumRetail = list.reduce((a,p)=>a+(Number(p.stock)||0)*(Number(p.price)||0),0);
-  const filtering = !!(state.search.trim() || state.productsType || state.productsFrasco || state.stockValueFilter!==null);
+  const filtering = !!(state.search.trim() || state.productsType || state.productsFrasco || state.productsNoBuy || state.stockValueFilter!==null);
   return `
   <div class="cards">
     <div class="card"><div class="label">Productos${filtering?' (con filtros)':''}</div><div class="value">${list.length}</div></div>
@@ -993,6 +1010,7 @@ function renderProducts(){
     <div style="display:flex;gap:8px;flex-wrap:wrap;">
       ${typeFilterSelectHtml('typeFilterProducts', state.productsType)}
       ${frascoFilterSelectHtml()}
+      ${noBuyFilterSelectHtml()}
       <button class="btn btn-secondary" id="bulkFrascoBtn" title="Marcar Sí o No en todos los productos que se ven ahora en la lista">Marcar frasco…</button>
       <button class="btn btn-secondary" id="importFrascosBtn" title="Marca Frasco = Sí en los artículos cuyos códigos vienen en un archivo .txt">Importar frascos (.txt)</button>
       <button class="btn btn-secondary" id="bulkTypeBtn" title="Asignar un tipo a varios productos a la vez">Asignar tipo…</button>
@@ -1000,6 +1018,7 @@ function renderProducts(){
       <button class="btn btn-secondary" id="importProductsBtn">Importar artículos (.txt)</button>
       <button class="btn btn-secondary" id="importPhotosBtn">Importar fotos</button>
       <button class="btn btn-secondary" id="importMarketPriceBtn">Importar valor de mercado</button>
+      <button class="btn btn-secondary" id="importShopsBtn" title="Precios de Primor y Druni para cada artículo">Importar precios de tiendas</button>
       ${sortDropdownHtml('productsSort', state.productsSort, true)}
       ${stockFilterDropdownHtml()}
       <button class="btn btn-secondary" id="exportExcelBtn">Exportar Excel</button>
@@ -1008,9 +1027,9 @@ function renderProducts(){
       <button class="btn btn-primary" id="addProductBtn">+ Nuevo producto</button>
     </div>
   </div>
-  <div class="panel">
+  <div class="panel products-panel">
     <table>
-      <thead><tr><th></th><th>Código</th><th>EAN</th><th>Nombre</th><th>Categoría</th><th>Tipo</th><th title="¿Tienes el frasco original para hacer este artículo? No es stock: es solo una marca. Pulsa para cambiar.">Frasco</th><th>Marca</th><th class="num">Stock</th><th class="num">Coste</th><th class="num">P. minorista</th><th class="num">P. mayorista</th><th class="num">V. mercado</th><th>Estado</th><th></th></tr></thead>
+      <thead><tr><th></th><th>Código</th><th>EAN</th><th>Nombre</th><th>Categoría</th><th>Tipo</th><th title="¿Tienes el frasco original para hacer este artículo? No es stock: es solo una marca. Pulsa para cambiar.">Frasco</th><th>Marca</th><th class="num">Stock</th><th class="num">Coste</th><th class="num">P. minorista</th><th class="num">P. mayorista</th><th class="num" title="Margen sobre el precio mayorista: (P. mayorista − Coste) ÷ P. mayorista. Sale — si falta el coste o el precio.">Margen %</th><th class="num">V. mercado</th><th class="num" title="Precio de venta al público del mismo perfume y tamaño en cada tienda. Pulsa el precio para abrir la página.">Tiendas</th><th>Estado</th><th title="Lista negra: artículos que no quieres volver a comprar. Pulsa para marcar o quitar. No cambia el stock ni los precios.">Lista negra</th><th></th></tr></thead>
       <tbody>${rows}</tbody>
     </table>
   </div>`;
@@ -1066,6 +1085,17 @@ function productForm(p){
   </div>
   <div class="sub" style="margin:-6px 0 12px;">El "valor medio de mercado" lo rellenas tú a mano consultando precios de referencia (Primor, Druni, Sabina, Liz, Douglas...). La app lo usa solo para comparar tu precio con el mercado, no lo consulta automáticamente.</div>
   <div class="field-row">
+    ${SHOPS.map(k=>`<div class="field"><label>${k.name} (${esc(DB.company.currency)})</label><input id="f_shop_${k.id}" type="number" step="0.01" min="0" value="${shopOf(p,k.id)?shopOf(p,k.id).p:''}">${shopOf(p,k.id)&&shopOf(p,k.id).d?`<div class="sub" style="font-size:11.5px;color:var(--muted);">${fmtDate(shopOf(p,k.id).d)}${shopOf(p,k.id).o?' · agotado':''}</div>`:''}</div>`).join('')}
+  </div>
+  <div class="field-row">
+    <div class="field"><label>Enlace de Primor</label><input id="f_shopurl_primor" value="${esc((shopOf(p,'primor')||{}).u||'')}" placeholder="https://www.primor.eu/…" autocomplete="off"></div>
+    <div class="field"><label>Enlace de Druni</label><input id="f_shopurl_druni" value="${esc((shopOf(p,'druni')||{}).u||'')}" placeholder="https://www.druni.es/…" autocomplete="off"></div>
+  </div>
+  <div class="field-row">
+    <div class="field"><label>Lista negra (no volver a comprar)</label><select id="f_noBuy"><option value="no" ${isNoBuy(p)?'':'selected'}>No</option><option value="si" ${isNoBuy(p)?'selected':''}>Sí, no comprar</option></select></div>
+    <div class="field" id="f_noBuy_wrap" style="${isNoBuy(p)?'':'display:none;'}"><label>Motivo (opcional)${isNoBuy(p)&&p.noBuyDate?' · marcado el '+fmtDate(p.noBuyDate):''}</label><input id="f_noBuyReason" value="${esc(p.noBuyReason||'')}" placeholder="Ej. Margen muy bajo" autocomplete="off"></div>
+  </div>
+  <div class="field-row">
     <div class="field"><label>Stock actual</label><input id="f_stock" type="number" value="${p.stock}"></div>
     <div class="field"><label>Stock mínimo</label><input id="f_minStock" type="number" value="${p.minStock}"></div>
   </div>
@@ -1089,6 +1119,7 @@ function openProductModal(id){
     document.getElementById('f_frasco_note').style.display = show ? '' : 'none';
   };
   document.getElementById('f_type').addEventListener('input', syncFrascoField);
+  document.getElementById('f_noBuy').addEventListener('change', e=>{ document.getElementById('f_noBuy_wrap').style.display = e.target.value==='si' ? '' : 'none'; });
 
   // ---- Lista de EAN (el primero es el principal) ----
   let eanList = existing ? allEans(existing) : [];
@@ -1173,11 +1204,16 @@ function openProductModal(id){
     data.ean = eanList[0] || '';
     data.eans = eanList.slice(1);
     const today = new Date().toISOString().slice(0,10);
+    data.noBuy = document.getElementById('f_noBuy').value==='si';
+    data.noBuyReason = data.noBuy ? document.getElementById('f_noBuyReason').value.trim() : '';
+    data.shops = shopsFromForm(existing, today);
+    data.noBuyDate = data.noBuy ? ((isNoBuy(existing) && existing.noBuyDate) || today) : '';
     if(existing){
       if(data.price !== existing.price) DB.priceHistory.push({ id: uid('ph'), productId: existing.id, date: today, field:'price', oldValue: existing.price, newValue: data.price });
       if(data.priceWholesale !== (existing.priceWholesale||0)) DB.priceHistory.push({ id: uid('ph'), productId: existing.id, date: today, field:'priceWholesale', oldValue: existing.priceWholesale||0, newValue: data.priceWholesale });
       if(data.marketPrice !== (existing.marketPrice||0)) DB.priceHistory.push({ id: uid('ph'), productId: existing.id, date: today, field:'marketPrice', oldValue: existing.marketPrice||0, newValue: data.marketPrice });
       if(data.cost !== existing.cost) DB.priceHistory.push({ id: uid('ph'), productId: existing.id, date: today, field:'cost', oldValue: existing.cost, newValue: data.cost });
+      logShopChanges(existing, data.shops, today);
       Object.assign(existing, data); toast('Producto actualizado');
     }
     else{
@@ -1512,6 +1548,7 @@ function openMovementModal(id, presetType, presetProductId){
     };
     if(presetProductId){
       const p = getProduct(presetProductId);
+      if(p && type==='in' && !confirmNoBuy(p)) return;
       if(p) batchDraft.items.push({ productId:p.id, name:p.name, qty:1, price: type==='in' ? p.cost : p.price, paid:false });
     }
   }
@@ -1530,6 +1567,7 @@ function addItemToBatch(productId){
   const p = getProduct(productId);
   if(!p) return;
   const existingItem = batchDraft.items.find(it=>it.productId===productId);
+  if(!existingItem && batchDraft.type==='in' && !confirmNoBuy(p)){ renderMovementBatchEditor(); return; }
   if(existingItem){ existingItem.qty += 1; }
   else{ batchDraft.items.push({ productId:p.id, name:p.name, qty:1, price: batchDraft.type==='in' ? p.cost : priceForClient(p, batchDraft.clientId), paid:false }); }
   renderMovementBatchEditor();
@@ -1545,7 +1583,7 @@ function updateItemSearchResults(query){
   } else {
     box.innerHTML = matches.map(p=>`<div class="search-dropdown-item" data-add-product="${p.id}">
       ${p.image?`<img src="${p.image}" class="thumb" alt="">`:`<div class="thumb thumb-empty"></div>`}
-      <div><div class="sdi-name">${esc(p.name)}</div><div class="sdi-meta">${esc(p.sku)} · Stock: ${p.stock}</div></div>
+      <div><div class="sdi-name">${esc(p.name)}${batchDraft.type==='in'?noBuyTagHtml(p):''}</div><div class="sdi-meta">${esc(p.sku)} · Stock: ${p.stock}</div></div>
     </div>`).join('');
     box.querySelectorAll('[data-add-product]').forEach(el=>el.addEventListener('mousedown', ev=>{
       ev.preventDefault();
@@ -1569,7 +1607,7 @@ function renderMovementBatchEditor(){
   const reasonOpts = reasons.map(r=>`<option value="${esc(r)}" ${batchDraft.reason===r?'selected':''}>${r}</option>`).join('');
   const itemRows = batchDraft.items.map((it,idx)=>`
     <tr>
-      <td>${esc(it.name)}</td>
+      <td>${esc(it.name)}${batchDraft.type==='in'?noBuyTagHtml(getProduct(it.productId)):''}</td>
       <td style="width:80px;"><input type="number" min="1" step="1" data-item-qty="${idx}" value="${it.qty}"></td>
       <td style="width:110px;"><input type="number" step="0.01" data-item-price="${idx}" value="${it.price}"></td>
       <td class="num" style="width:100px;">${fmtMoney(it.qty*it.price)}</td>
@@ -1793,9 +1831,16 @@ function openImportItemsIntoBatch(){
         if(!parsedRows.length){ toast('El archivo no contiene filas válidas'); renderMovementBatchEditor(); return; }
         const notFound = [];
         let added = 0;
+        // Lista negra: en las entradas se avisa una sola vez con todos los artículos marcados del archivo
+        let skipNoBuy = new Set();
+        if(batchDraft.type==='in'){
+          const blocked = [...new Set(parsedRows.map(r=>findProductByCode(r.articulo)).filter(p=>p && isNoBuy(p) && !batchDraft.items.some(it=>it.productId===p.id)))];
+          if(blocked.length && !confirm(blocked.length+' artículo(s) de este archivo están en tu lista negra (no volver a comprar):\n\n'+blocked.slice(0,12).map(p=>'• '+p.name+(p.noBuyReason?' ('+p.noBuyReason+')':'')).join('\n')+(blocked.length>12?'\n… y '+(blocked.length-12)+' más':'')+'\n\nAceptar = añadirlos igualmente\nCancelar = dejarlos fuera y añadir el resto')) skipNoBuy = new Set(blocked.map(p=>p.id));
+        }
         parsedRows.forEach(r=>{
           const p = findProductByCode(r.articulo);
           if(!p){ notFound.push(r.articulo); return; }
+          if(skipNoBuy.has(p.id)) return;
           const existingItem = batchDraft.items.find(it=>it.productId===p.id);
           if(existingItem){ existingItem.qty += r.unidades; }
           else{ batchDraft.items.push({ productId:p.id, name:p.name, qty:r.unidades, price: batchDraft.type==='in'?p.cost:priceForClient(p, batchDraft.clientId), paid:false }); }
@@ -1840,7 +1885,7 @@ function renderOrders(){
       <td>${fmtDate(o.date)}</td>
       <td>${esc(o.name)}</td>
       <td>${esc(cl?cl.name:'—')}</td>
-      <td class="num">${o.items.length}</td>
+      <td class="num">${o.items.length}${orderNoBuyTagHtml(o)}</td>
       <td class="num">${fmtMoney(orderTotal(o))}</td>
       <td>${orderStatusBadge(o.status)}</td>
       <td><div class="row-actions" onclick="event.stopPropagation();">
@@ -1878,6 +1923,7 @@ function addItemToOrder(productId){
   const p = getProduct(productId);
   if(!p) return;
   const existingItem = orderDraft.items.find(it=>it.productId===productId);
+  if(!existingItem && !confirmNoBuy(p, 'al pedido')){ renderOrderEditor(); return; }
   if(existingItem){ existingItem.qty += 1; }
   else{ orderDraft.items.push({ productId:p.id, name:p.name, qty:1, price: priceForClient(p, orderDraft.clientId) }); }
   renderOrderEditor();
@@ -1893,7 +1939,7 @@ function updateOrderSearchResults(query){
   } else {
     box.innerHTML = matches.map(p=>`<div class="search-dropdown-item" data-add-order-product="${p.id}">
       ${p.image?`<img src="${p.image}" class="thumb" alt="">`:`<div class="thumb thumb-empty"></div>`}
-      <div><div class="sdi-name">${esc(p.name)}</div><div class="sdi-meta">${esc(p.sku)} · Stock: ${p.stock}</div></div>
+      <div><div class="sdi-name">${esc(p.name)}${noBuyTagHtml(p)}</div><div class="sdi-meta">${esc(p.sku)} · Stock: ${p.stock}</div></div>
     </div>`).join('');
     box.querySelectorAll('[data-add-order-product]').forEach(el=>el.addEventListener('mousedown', ev=>{
       ev.preventDefault();
@@ -1914,7 +1960,7 @@ function renderOrderEditor(){
   const cliOpts = `<option value="">— Ninguno —</option>` + DB.clients.map(c=>`<option value="${c.id}" ${orderDraft.clientId===c.id?'selected':''}>${esc(c.name)} ${c.type==='wholesale'?'(Mayorista)':'(Minorista)'}</option>`).join('');
   const itemRows = orderDraft.items.map((it,idx)=>`
     <tr>
-      <td>${esc(it.name)}</td>
+      <td>${esc(it.name)}${noBuyTagHtml(getProduct(it.productId))}</td>
       <td style="width:80px;"><input type="number" min="1" step="1" data-order-item-qty="${idx}" value="${it.qty}"></td>
       <td style="width:110px;"><input type="number" step="0.01" data-order-item-price="${idx}" value="${it.price}"></td>
       <td class="num" style="width:100px;">${fmtMoney(it.qty*it.price)}</td>
@@ -2016,7 +2062,7 @@ function viewOrder(id){
   const o = DB.orders.find(x=>x.id===id);
   if(!o) return;
   const cl = o.clientId ? getClient(o.clientId) : null;
-  const rows = o.items.map(it=>`<tr><td>${esc(it.name)}</td><td class="num">${it.qty}</td><td class="num">${fmtMoney(it.price)}</td><td class="num">${fmtMoney(it.qty*it.price)}</td></tr>`).join('');
+  const rows = o.items.map(it=>`<tr><td>${esc(it.name)}<span class="no-print">${noBuyTagHtml(getProduct(it.productId))}</span></td><td class="num">${it.qty}</td><td class="num">${fmtMoney(it.price)}</td><td class="num">${fmtMoney(it.qty*it.price)}</td></tr>`).join('');
   const total = orderTotal(o);
   const body = `
     <div style="display:flex;justify-content:space-between;margin-bottom:16px;">
@@ -2563,6 +2609,159 @@ function typeChipsHtml(){
   if(!types.length) return '';
   return `<div class="type-chips">${types.map(t=>`<button type="button" class="type-chip" data-type-chip="${esc(t.name)}">${esc(t.name)}</button>`).join('')}</div>`;
 }
+/* ===================== PRECIOS DE TIENDAS (Primor y Druni) ===================== */
+// p.shops = { primor:{p:precio, u:enlace, d:fecha, o:agotado}, druni:{...}, primorIC:{...} }. Solo informativo: no cambia stock, coste ni precios de venta.
+const SHOPS = [ { id:'primor', name:'Primor', short:'P' }, { id:'druni', name:'Druni', short:'D' }, { id:'primorIC', name:'Primor Canarias', short:'Can' } ];
+function shopOf(p, id){ const x = p && p.shops && p.shops[id]; return x && x.p>0 ? x : null; }
+function safeShopUrl(u){ u = String(u||'').trim(); return /^https:\/\/([a-z0-9-]+\.)*(primor\.eu|druni\.es)\//i.test(u) ? u : ''; }
+function shopUrl(p, id){
+  if(id==='primorIC'){ const b = safeShopUrl((shopOf(p,'primor')||shopOf(p,'primorIC')||{}).u); return b.replace('/es_es/','/es_ic/'); }
+  return safeShopUrl((shopOf(p,id)||{}).u);
+}
+function cheapestShop(p){
+  const all = SHOPS.map(k=>shopOf(p,k.id)).filter(Boolean), stock = all.filter(x=>!x.o); // si alguna tiene existencias, solo cuentan esas
+  const v = (stock.length?stock:all).map(x=>x.p);
+  return v.length ? Math.min(...v) : null;
+}
+function shopCellHtml(p){
+  const min = cheapestShop(p), today = Date.now();
+  const lines = SHOPS.filter(k=>shopOf(p,k.id)).map(k=>{
+    const x = shopOf(p,k.id), u = shopUrl(p,k.id);
+    const old = x.d && (today - new Date(x.d).getTime()) > 40*86400000;
+    const tip = k.name+(x.d?' · '+fmtDate(x.d):'')+(x.o?' · agotado':'')+(old?' · más de 40 días sin actualizar':'');
+    const txt = `${fmtMoney(x.p)}${x.o?' (agot.)':''}`;
+    return `<div style="white-space:nowrap;font-size:12px;${old||x.o?'opacity:.55;':''}${x.p===min?'font-weight:700;':''}" title="${esc(tip)}">${k.short} ${u?`<a href="${esc(u)}" target="_blank" rel="noopener noreferrer" style="color:inherit;">${txt}</a>`:txt}</div>`;
+  });
+  if(!lines.length) return '<span class="sub">—</span>';
+  const all = SHOPS.map(k=>shopOf(p,k.id)).filter(x=>x&&!x.o).map(x=>x.p);
+  if(all.length && p.priceWholesale>0 && p.priceWholesale>=Math.min(...all)) lines.push('<span class="badge badge-warning" title="Tu precio mayorista es igual o más alto que el de alguna tienda">Mayorista ≥ tienda</span>');
+  return lines.join('');
+}
+function shopExportCells(p){
+  const ds = SHOPS.map(k=>shopOf(p,k.id)).filter(x=>x&&x.d).map(x=>x.d).sort();
+  return [...SHOPS.map(k=>{ const x = shopOf(p,k.id); return x ? fmtMoney(x.p)+(x.o?' (agotado)':'') : ''; }), ds.length ? fmtDate(ds[ds.length-1]) : ''];
+}
+function shopsFromForm(existing, today){
+  const out = {};
+  SHOPS.forEach(k=>{
+    const v = parseFloat(document.getElementById('f_shop_'+k.id).value)||0;
+    const prev = shopOf(existing, k.id) || {};
+    const ui = document.getElementById('f_shopurl_'+k.id);
+    const u = ui ? safeShopUrl(ui.value) : (prev.u||'');
+    if(v>0) out[k.id] = prev.p===v ? { ...prev, u } : { p:v, u, d:today };
+  });
+  return out;
+}
+function logShopChanges(p, next, today){
+  SHOPS.forEach(k=>{
+    const a = shopOf(p,k.id), b = next[k.id];
+    if(b && (!a || a.p!==b.p)) DB.priceHistory.push({ id: uid('ph'), productId: p.id, date: today, field:'shop_'+k.id, oldValue: a?a.p:null, newValue: b.p });
+  });
+}
+/* CODIGO;PRIMOR;DRUNI;PRIMOR_CANARIAS;URL_PRIMOR;URL_DRUNI;FECHA — precio vacío = conservar el anterior; "49,95 AGOTADO" marca sin existencias */
+function parseShopsTxt(text){
+  const rows = [], bad = [];
+  text.replace(/^\uFEFF/,'').split(/\r?\n/).map(l=>l.trim()).filter(Boolean).forEach((l,i)=>{
+    if(i===0 && /CODIGO/i.test(l)) return;
+    const c = l.split(';').map(x=>x.trim());
+    const price = t=>{ t = t||''; if(!t) return null; const m = t.match(/^(\d+(?:[.,]\d{1,2})?)\s*(?:€)?\s*(AGOTADO)?$/i); return m && parseFloat(m[1].replace(',','.'))>0 ? { p:parseFloat(m[1].replace(',','.')), o:!!m[2] } : undefined; };
+    const v = { primor:price(c[1]), druni:price(c[2]), primorIC:price(c[3]) };
+    if(!c[0] || Object.values(v).includes(undefined) || !Object.values(v).some(Boolean)){ bad.push(l.slice(0,80)); return; }
+    rows.push({ code:c[0], v, u:{ primor:safeShopUrl(c[4]), druni:safeShopUrl(c[5]) }, d:/^\d{4}-\d{2}-\d{2}$/.test(c[6]||'') ? c[6] : new Date().toISOString().slice(0,10) });
+  });
+  return { rows, bad };
+}
+function openImportShopsModal(){
+  openModal('Importar precios de tiendas (.txt)', `
+    <p style="font-size:12.5px;color:var(--ink-2);margin-top:0;">Una línea por artículo. Si una tienda va vacía, <strong>se conserva</strong> el precio que ya tenías.</p>
+    <div style="font-size:11.5px;font-family:monospace;background:#f7f7f5;border-radius:8px;padding:8px;margin-bottom:10px;overflow:auto;">CODIGO;PRIMOR;DRUNI;PRIMOR_CANARIAS;URL_PRIMOR;URL_DRUNI;FECHA</div>
+    <div class="field"><label>Archivo (.txt)</label><input id="is_file" type="file" accept=".txt,.csv,text/plain"></div>
+    <div class="field"><label>¿Cambiar también el "Valor de mercado"?</label><select id="is_market">
+      <option value="min">Sí: el más barato de todas las tiendas (es el que mira el cliente)</option>
+      <option value="no">No, dejarlo como está</option></select></div>
+    <div class="sub" style="font-size:12px;">No se tocan el stock, el coste ni tus precios de venta.</div>
+    <div id="is_preview" style="margin-top:12px;"></div>
+    <div class="modal-actions"><button class="btn btn-secondary" id="cancelBtn">Cancelar</button><button class="btn btn-primary" id="is_apply" disabled>Aplicar</button></div>`);
+  document.getElementById('cancelBtn').addEventListener('click', closeModal);
+  let ready = [];
+  document.getElementById('is_file').addEventListener('change', async e=>{
+    const f = e.target.files[0]; if(!f) return;
+    const { rows, bad } = parseShopsTxt(await f.text());
+    const missing = []; ready = [];
+    rows.forEach(x=>{ const p = findProductByCode(x.code); if(p) ready.push({ p, x }); else missing.push(x.code); });
+    const ch = [];
+    ready.forEach(({p,x})=>SHOPS.forEach(k=>{ const a = shopOf(p,k.id), b = x.v[k.id]; if(a && b && a.p!==b.p) ch.push({ n:p.name, s:k.name, a:a.p, b:b.p }); }));
+    ch.sort((m,n)=>Math.abs(n.b-n.a)-Math.abs(m.b-m.a));
+    document.getElementById('is_preview').innerHTML = `
+      <div style="font-size:13px;"><strong>${ready.length}</strong> artículos listos para actualizar${ch.length?` · <strong>${ch.length}</strong> precios han cambiado`:''}</div>
+      ${ch.length?`<div style="max-height:200px;overflow:auto;border:1px solid var(--border);border-radius:8px;padding:8px 10px;margin-top:6px;font-size:12.5px;">${ch.map(c=>`<div style="padding:2px 0;">${esc(c.n)} · ${c.s}: ${fmtMoney(c.a)} → <strong>${fmtMoney(c.b)}</strong></div>`).join('')}</div>`:''}
+      ${missing.length?`<div style="margin-top:8px;color:var(--critical);font-size:12.5px;">${missing.length} códigos no existen y se ignoran: ${esc(missing.join(', '))}</div>`:''}
+      ${bad.length?`<div style="margin-top:8px;color:var(--critical);font-size:12.5px;">${bad.length} líneas mal escritas, se ignoran: ${esc(bad.slice(0,5).join(' | '))}</div>`:''}`;
+    document.getElementById('is_apply').disabled = !ready.length;
+  });
+  document.getElementById('is_apply').addEventListener('click', ()=>{
+    const mode = document.getElementById('is_market').value, today = new Date().toISOString().slice(0,10);
+    ready.forEach(({p,x})=>{
+      const next = { ...(p.shops||{}) };
+      SHOPS.forEach(k=>{
+        const b = x.v[k.id], prev = next[k.id]||{}; if(!b) return;
+        next[k.id] = { p:b.p, u:(x.u[k.id]||prev.u||''), d:x.d }; if(b.o) next[k.id].o = true;
+        if(k.id==='primorIC') next[k.id].u = x.u.primor || prev.u || '';
+      });
+      logShopChanges(p, next, today); p.shops = next;
+      const m = mode==='min' ? cheapestShop(p) : null;
+      if(m && m!==(p.marketPrice||0)){ DB.priceHistory.push({ id: uid('ph'), productId: p.id, date: today, field:'marketPrice', oldValue: p.marketPrice||0, newValue: m }); p.marketPrice = m; }
+    });
+    const n = ready.length; closeModal(); toast(n+' artículos actualizados con los precios de tiendas'); render();
+  });
+}
+
+/* ===================== LISTA NEGRA (no volver a comprar) Y MARGEN ===================== */
+// Es solo una marca (vale para cualquier tipo de artículo): no cambia stock ni precios, ni impide vender lo que quede.
+function isNoBuy(p){ return !!(p && p.noBuy===true); }
+function noBuyTitle(p){
+  if(!isNoBuy(p)) return 'Pulsa para marcarlo como "No comprar"';
+  return 'En la lista negra'+(p.noBuyDate?' desde el '+fmtDate(p.noBuyDate):'')+(p.noBuyReason?': '+p.noBuyReason:'')+'. Pulsa para quitarlo.';
+}
+function noBuyBadgeHtml(p){
+  const on = isNoBuy(p);
+  return `<button type="button" class="badge ${on?'badge-critical':'badge-muted'}" data-toggle-nobuy="${p.id}" title="${esc(noBuyTitle(p))}" style="border:0;cursor:pointer;font-family:inherit;white-space:nowrap;">${on?'No comprar':'Marcar'}</button>`;
+}
+function noBuyTagHtml(p){ return isNoBuy(p) ? ` <span class="badge badge-critical" title="${esc(p.noBuyReason||'Lista negra')}">No comprar</span>` : ''; }
+function orderNoBuyTagHtml(o){
+  // Solo en pedidos pendientes: también avisa si el artículo se marcó después de apuntarlo
+  if(o.status==='served') return '';
+  const n = o.items.filter(it=>isNoBuy(getProduct(it.productId))).length;
+  return n ? ` <span class="badge badge-critical" title="Artículos de este pedido que están en tu lista negra" style="white-space:nowrap;">${n} no comprar</span>` : '';
+}
+function noBuyFilterLabels(){
+  const n = DB.products.filter(isNoBuy).length;
+  return ['Lista negra: todos', `Solo lista negra (${n})`, `Ocultar lista negra (${DB.products.length-n})`];
+}
+function noBuyFilterSelectHtml(){
+  const l = noBuyFilterLabels(), cur = state.productsNoBuy;
+  return `<select class="type-select" id="noBuyFilterProducts" title="Filtrar por lista negra (no volver a comprar)">
+    <option value="">${l[0]}</option>
+    <option value="solo" ${cur==='solo'?'selected':''}>${l[1]}</option>
+    <option value="ocultar" ${cur==='ocultar'?'selected':''}>${l[2]}</option>
+  </select>`;
+}
+function confirmNoBuy(p, destino){
+  if(!isNoBuy(p)) return true;
+  return confirm('⚠ "'+p.name+'" está en tu lista negra (no volver a comprar)'+(p.noBuyDate?' desde el '+fmtDate(p.noBuyDate):'')+'.'+(p.noBuyReason?'\nMotivo: '+p.noBuyReason:'')+'\n\n¿Añadirlo '+(destino||'a la entrada')+' igualmente?');
+}
+/* Margen sobre el precio mayorista, en %. null si falta el coste o el precio */
+function wholesaleMarginPct(p){
+  const c = Number(p.cost)||0, w = Number(p.priceWholesale)||0;
+  return (c>0 && w>0) ? ((w-c)/w)*100 : null;
+}
+function marginLabel(p){ const m = wholesaleMarginPct(p); return m===null ? '' : m.toFixed(1).replace('.',',')+' %'; }
+function marginCellHtml(p){
+  const m = wholesaleMarginPct(p);
+  if(m===null) return '<span class="sub" title="Falta el coste o el precio mayorista">—</span>';
+  return `<span class="${m<0?'critical':''}" style="white-space:nowrap;">${marginLabel(p)}</span>`;
+}
+
 /* ===================== FRASCO DISPONIBLE (marca Sí/No, no es stock) ===================== */
 // La marca Frasco solo existe para artículos de tipo Minitalla. En probadores y demás tipos no se muestra ni se cambia.
 function isMinitalla(p){ return normTxt(productTypeOf(p))==='minitalla'; }
@@ -2588,7 +2787,7 @@ function openBulkFrascoModal(){
   const list = visible.filter(isMinitalla);
   const skipped = visible.length - list.length;
   if(!list.length){ toast('No hay minitallas en la lista'); return; }
-  const filtering = !!(state.search.trim() || state.productsType || state.productsFrasco || state.stockValueFilter!==null);
+  const filtering = !!(state.search.trim() || state.productsType || state.productsFrasco || state.productsNoBuy || state.stockValueFilter!==null);
   const yes = list.filter(hasFrasco).length;
   openModal('Marcar frasco disponible', `
     <div style="margin-bottom:10px;">Se cambiará la marca <strong>Frasco</strong> en las <strong>${list.length}</strong> minitallas que se ven ahora en la lista${filtering?' (con la búsqueda y los filtros actuales)':''}.${skipped?` Los otros ${skipped} artículos visibles (probadores u otros tipos) no se tocan.`:''} Ahora mismo ${yes} están en Sí y ${list.length-yes} en No.</div>
@@ -2833,7 +3032,7 @@ function histCompute(h){
 }
 function histPriceChanges(h){
   if(!h.productId) return [];
-  const labels = { price:'Precio minorista', priceWholesale:'Precio mayorista', cost:'Coste', marketPrice:'Valor de mercado' };
+  const labels = { price:'Precio minorista', priceWholesale:'Precio mayorista', cost:'Coste', marketPrice:'Valor de mercado', shop_primor:'Primor', shop_druni:'Druni', shop_primorIC:'Primor Canarias' };
   return DB.priceHistory.filter(e=>e.productId===h.productId && (!h.from || e.date>=h.from) && (!h.to || e.date<=h.to))
     .sort((a,b)=>b.date.localeCompare(a.date))
     .map(e=>({ date:e.date, concept:labels[e.field]||e.field, oldValue:e.oldValue, newValue:e.newValue }));
@@ -3405,8 +3604,8 @@ function getExportDataForView(){
   }
   if(view==='products'){
     const list = filteredSortedProducts();
-    return { title:'Productos', headers:['Código','EAN','EAN adicionales','Nombre','Categoría','Tipo','Frasco','Marca','Stock','Coste','P. minorista','P. mayorista','V. mercado','Estado'],
-      rows: list.map(p=>[p.sku, allEans(p)[0]||'', allEans(p).slice(1).join(' | '), p.name, p.category, productTypeOf(p), frascoLabel(p), p.brand||'', p.stock+' '+p.unit, fmtMoney(p.cost), fmtMoney(p.price), fmtMoney(p.priceWholesale||0), p.marketPrice?fmtMoney(p.marketPrice):'', stockStatus(p).label]) };
+    return { title:'Productos', headers:['Código','EAN','EAN adicionales','Nombre','Categoría','Tipo','Frasco','Marca','Stock','Coste','P. minorista','P. mayorista','Margen %','V. mercado','Primor','Druni','Primor Canarias','Fecha precios tiendas','Estado','No comprar','Motivo no comprar'],
+      rows: list.map(p=>[p.sku, allEans(p)[0]||'', allEans(p).slice(1).join(' | '), p.name, p.category, productTypeOf(p), frascoLabel(p), p.brand||'', p.stock+' '+p.unit, fmtMoney(p.cost), fmtMoney(p.price), fmtMoney(p.priceWholesale||0), marginLabel(p), p.marketPrice?fmtMoney(p.marketPrice):'', ...shopExportCells(p), stockStatus(p).label, isNoBuy(p)?'Sí':'', isNoBuy(p)?(p.noBuyReason||''):'']) };
   }
   if(view==='movements'){
     const list = filteredBatches();
@@ -3479,7 +3678,7 @@ function xmlEsc(s){ return String(s??'').replace(/[&<>"']/g, c=>({'&':'&amp;','<
 function exportProductsExcelWithPhotos(){
   const list = filteredSortedProducts();
   if(!list.length){ toast('No hay datos para exportar'); return; }
-  const headers = ['Foto','Código','EAN','EAN adicionales','Nombre','Categoría','Tipo','Frasco','Marca','Stock','Coste','P. minorista','P. mayorista','V. mercado','Estado'];
+  const headers = ['Foto','Código','EAN','EAN adicionales','Nombre','Categoría','Tipo','Frasco','Marca','Stock','Coste','P. minorista','P. mayorista','Margen %','V. mercado','Primor','Druni','Primor Canarias','Fecha precios tiendas','Estado','No comprar','Motivo no comprar'];
   const ROW_H = 78; // points
   const COL_W = 16; // Foto column width (character units)
   const IMG_PX = 90;
@@ -3498,7 +3697,7 @@ function exportProductsExcelWithPhotos(){
   list.forEach((p, i)=>{
     const excelRow = i + 2; // 1-indexed, header is row 1
     const st = stockStatus(p);
-    const values = ['', p.sku, allEans(p)[0]||'', allEans(p).slice(1).join(' | '), p.name, p.category, productTypeOf(p), frascoLabel(p), p.brand||'', p.stock+' '+p.unit, fmtMoney(p.cost), fmtMoney(p.price), fmtMoney(p.priceWholesale||0), p.marketPrice?fmtMoney(p.marketPrice):'', st.label];
+    const values = ['', p.sku, allEans(p)[0]||'', allEans(p).slice(1).join(' | '), p.name, p.category, productTypeOf(p), frascoLabel(p), p.brand||'', p.stock+' '+p.unit, fmtMoney(p.cost), fmtMoney(p.price), fmtMoney(p.priceWholesale||0), marginLabel(p), p.marketPrice?fmtMoney(p.marketPrice):'', ...shopExportCells(p), st.label, isNoBuy(p)?'Sí':'', isNoBuy(p)?(p.noBuyReason||''):''];
     const cells = values.map((v,ci)=>`<c r="${colLetter(ci)}${excelRow}" t="inlineStr"><is><t>${xmlEsc(String(v))}</t></is></c>`).join('');
     sheetRows += `<row r="${excelRow}" ht="${ROW_H}" customHeight="1">${cells}</row>`;
 
@@ -3622,7 +3821,7 @@ function exportProductsPDFWithPhotos(){
   const list = filteredSortedProducts();
   if(!list.length){ toast('No hay datos para exportar'); return; }
   const stamp = new Date().toLocaleDateString('es-ES');
-  const theadHtml = `<tr><th style="width:56px;">Foto</th><th>Código</th><th>EAN</th><th>EAN adicionales</th><th>Nombre</th><th>Categoría</th><th>Tipo</th><th>Frasco</th><th>Marca</th><th>Stock</th><th>Coste</th><th>P. minorista</th><th>P. mayorista</th><th>V. mercado</th><th>Estado</th></tr>`;
+  const theadHtml = `<tr><th style="width:56px;">Foto</th><th>Código</th><th>EAN</th><th>EAN adicionales</th><th>Nombre</th><th>Categoría</th><th>Tipo</th><th>Frasco</th><th>Marca</th><th>Stock</th><th>Coste</th><th>P. minorista</th><th>P. mayorista</th><th>Margen %</th><th>V. mercado</th><th>Tiendas</th><th>Estado</th><th>No comprar</th></tr>`;
   const tbodyHtml = list.map(p=>{
     const st = stockStatus(p);
     const photoCell = p.image ? `<img src="${p.image}" class="thumb" alt="">` : `<div class="thumb thumb-empty"></div>`;
@@ -3640,8 +3839,11 @@ function exportProductsPDFWithPhotos(){
       <td style="vertical-align:middle;">${fmtMoney(p.cost)}</td>
       <td style="vertical-align:middle;">${fmtMoney(p.price)}</td>
       <td style="vertical-align:middle;">${fmtMoney(p.priceWholesale||0)}</td>
+      <td style="vertical-align:middle;">${marginLabel(p)||'—'}</td>
       <td style="vertical-align:middle;">${p.marketPrice?fmtMoney(p.marketPrice):'—'}</td>
+      <td style="vertical-align:middle;white-space:nowrap;">${SHOPS.filter(k=>shopOf(p,k.id)).map(k=>k.name+': '+fmtMoney(shopOf(p,k.id).p)).join('<br>')||'—'}</td>
       <td style="vertical-align:middle;">${esc(st.label)}</td>
+      <td style="vertical-align:middle;">${isNoBuy(p)?'Sí'+(p.noBuyReason?' · '+esc(p.noBuyReason):''):''}</td>
     </tr>`;
   }).join('');
   const body = `
@@ -3724,6 +3926,24 @@ function attachViewListeners(){
   if(tfm) tfm.addEventListener('change', e=>{ state.movType = e.target.value; render(); });
   const ffp = document.getElementById('frascoFilterProducts');
   if(ffp) ffp.addEventListener('change', e=>{ state.productsFrasco = e.target.value; render(); });
+  const nbf = document.getElementById('noBuyFilterProducts');
+  if(nbf) nbf.addEventListener('change', e=>{ state.productsNoBuy = e.target.value; render(); });
+  // Marcar / quitar de la lista negra: se actualiza en el sitio para no perder la posición
+  document.querySelectorAll('[data-toggle-nobuy]').forEach(b=>b.addEventListener('click', ()=>{
+    const p = getProduct(b.dataset.toggleNobuy); if(!p) return;
+    if(isNoBuy(p)){
+      if(p.noBuyReason && !confirm('¿Quitar "'+p.name+'" de la lista negra? Se borrará el motivo: '+p.noBuyReason)) return;
+      p.noBuy = false; p.noBuyReason = ''; p.noBuyDate = '';
+    } else { p.noBuy = true; p.noBuyReason = ''; p.noBuyDate = new Date().toISOString().slice(0,10); }
+    const on = isNoBuy(p);
+    b.textContent = on ? 'No comprar' : 'Marcar'; b.title = noBuyTitle(p);
+    b.classList.toggle('badge-critical', on); b.classList.toggle('badge-muted', !on);
+    const sel = document.getElementById('noBuyFilterProducts');
+    if(sel) noBuyFilterLabels().forEach((t,i)=>{ sel.options[i].textContent = t; });
+    toast(on ? 'Añadido a la lista negra' : 'Quitado de la lista negra');
+    if(typeof scheduleAutosave === 'function') scheduleAutosave();
+  }));
+  const importShopsBtn = document.getElementById('importShopsBtn'); if(importShopsBtn) importShopsBtn.addEventListener('click', openImportShopsModal);
   const importFrascosBtn = document.getElementById('importFrascosBtn'); if(importFrascosBtn) importFrascosBtn.addEventListener('click', openImportFrascosModal);
   const bulkFrascoBtn = document.getElementById('bulkFrascoBtn'); if(bulkFrascoBtn) bulkFrascoBtn.addEventListener('click', openBulkFrascoModal);
   // Cambio rápido Sí/No en la lista: se actualiza en el sitio (sin redibujar) para no perder la posición
