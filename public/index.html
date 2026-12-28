@@ -269,7 +269,7 @@ let DB = {
   priceHistory: []
 };
 
-let state = { view:'dashboard', search:'', editingInvoiceId:null, dismissedBanner:false, stats:{ dateFrom:'', dateTo:'', category:'', productId:'', brand:'', priceMin:'', priceMax:'' },
+let state = { buyAdvice:{ months:3, cover:1, sort:'gain', all:false }, view:'dashboard', search:'', editingInvoiceId:null, dismissedBanner:false, stats:{ dateFrom:'', dateTo:'', category:'', productId:'', brand:'', priceMin:'', priceMax:'' },
   productsSort:{ field:null, dir:null }, stockValueFilter:null, openDropdown:null, productsType:'', movType:'', productsFrasco:'', productsNoBuy:'' };
 
 /* ===================== HELPERS ===================== */
@@ -775,6 +775,90 @@ function statsMonthlySeries(rows){
     return { key:k, label: d.toLocaleDateString('es-ES',{month:'short', year:'2-digit'}), value: map[k].value, qty: map[k].qty };
   });
 }
+/* ---- Qué me conviene comprar: ganancia real (ganancia por unidad × unidades vendidas) y dinero parado ---- */
+const BUY_NOT_SALE = ['Merma/Rotura','Ajuste de inventario (conteo)','Uso interno','Devolución a proveedor'];
+function buyAdviceData(){
+  const o = state.buyAdvice, f = state.stats, iso = d=>d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');
+  const now = new Date(), today = iso(now);
+  const first = new Date(now.getFullYear(), now.getMonth()-o.months, 1); // evita saltos de mes (31 → 30)
+  first.setDate(Math.min(now.getDate(), new Date(first.getFullYear(), first.getMonth()+1, 0).getDate()));
+  const from = iso(first);
+  const use = p=>!!p && !isMinitalla(p) && (!f.productId || p.id===f.productId) && statsPassesProductFilters(p, f);
+  const sold = {}, lastIn = {}, pend = {}; let firstSale = '';
+  const add = (it, date, sign)=>{
+    if(!(it.price>0)) return;
+    if(sign>0 && (!firstSale || date<firstSale)) firstSale = date;
+    if(date<from || date>today) return;
+    const v = sold[it.productId] || (sold[it.productId] = { qty:0, rev:0 });
+    v.qty += sign*it.qty; v.rev += sign*it.qty*it.price;
+  };
+  DB.invoices.forEach(i=>{ if(i.status!=='draft') i.items.forEach(it=>add(it, i.date, 1)); });
+  DB.movementBatches.forEach(b=>{
+    if(b.status!=='confirmed') return;
+    if(b.type==='out'){ if(!BUY_NOT_SALE.includes(b.reason)) b.items.forEach(it=>add(it, b.date, 1)); return; }
+    if(b.reason==='Devolución de cliente') b.items.forEach(it=>add(it, b.date, -1));
+    else b.items.forEach(it=>{ if(!lastIn[it.productId] || b.date>lastIn[it.productId]) lastIn[it.productId] = b.date; });
+  });
+  DB.orders.forEach(d=>{ if(d.status!=='served') d.items.forEach(it=>{ pend[it.productId] = (pend[it.productId]||0)+(Number(it.qty)||0); }); });
+  // Si hay menos historial que el periodo elegido, el ritmo se calcula solo con el tiempo que hay datos (mínimo un mes)
+  const start = firstSale && firstSale>from ? firstSale : from;
+  const span = start>from ? Math.max(1, Math.min(o.months, (new Date(today)-new Date(start))/86400000/30.44)) : o.months;
+  const rows = [], noCost = [], stuck = [];
+  DB.products.forEach(p=>{
+    if(!use(p)) return;
+    const v = sold[p.id], stock = Number(p.stock)||0, orders = pend[p.id]||0;
+    if(v && v.qty>0){
+      if(!(p.cost>0)){ noCost.push(p); return; }
+      const rate = v.qty/span, gain = v.rev-p.cost*v.qty, no = isNoBuy(p) || gain<=0;
+      const need = Math.max(0, Math.ceil(rate*o.cover+orders-Math.max(0,stock)-1e-9));
+      rows.push({ p, qty:v.qty, unit:gain/v.qty, gain, stock, orders, rate, lasts: stock>0 ? stock/rate : 0, need: no?0:need, no });
+    } else if(stock>0 && p.cost>0 && !(lastIn[p.id]>=from)) stuck.push({ p, stock, value:stock*p.cost });
+  });
+  const key = { gain:r=>r.gain, qty:r=>r.qty, unit:r=>r.unit }[o.sort] || (r=>r.gain);
+  rows.sort((a,b)=>(a.no-b.no) || key(b)-key(a) || b.gain-a.gain);
+  stuck.sort((a,b)=>b.value-a.value);
+  return { rows, noCost, stuck, from, start, short: start>from, span };
+}
+function buyAdviceVerdict(r){
+  if(isNoBuy(r.p)) return ['No comprar','badge-critical',noBuyWhy(r.p)||'Está en tu lista negra'];
+  if(r.no) return ['Sin ganancia','badge-critical','Lo has vendido al coste o por debajo'];
+  if(!r.need) return ['Tienes suficiente','badge-muted','Tu stock cubre las ventas previstas'];
+  if(r.qty<2 && !r.orders) return ['Pocas ventas','badge-warning','Solo se ha vendido 1 unidad: puede ser casualidad'];
+  return ['Comprar','badge-good','Se vende, deja ganancia y te falta stock'];
+}
+function buyAdviceHtml(){
+  const o = state.buyAdvice, d = buyAdviceData();
+  const opt = (v,t,c)=>`<option value="${v}" ${String(c)===String(v)?'selected':''}>${t}</option>`;
+  const shown = o.all ? d.rows : d.rows.slice(0,20), buy = d.rows.filter(r=>buyAdviceVerdict(r)[0]==='Comprar');
+  const body = shown.length ? shown.map((r,i)=>{ const v = buyAdviceVerdict(r); return `<tr${r.no?' style="opacity:.7;"':''}>
+      <td class="num">${i+1}</td><td>${esc(r.p.name)}<div class="sub">${esc(r.p.sku||'')}</div></td>
+      <td class="num">${r.qty}</td><td class="num">${fmtMoney(r.unit)}</td><td class="num"><strong>${fmtMoney(r.gain)}</strong></td>
+      <td class="num">${r.stock}</td><td class="num">${r.orders||'—'}</td>
+      <td class="num">${r.stock>0 ? (r.lasts>=12?'más de 1 año':r.lasts<1?Math.max(1,Math.round(r.lasts*30))+' días':r.lasts.toFixed(1).replace('.',',')+' meses') : 'agotado'}</td>
+      <td class="num"><strong>${r.need||'—'}</strong></td>
+      <td><span class="badge ${v[1]}" title="${esc(v[2])}" style="white-space:nowrap;">${v[0]}</span></td></tr>`; }).join('')
+    : `<tr><td colspan="10" class="empty">No hay ventas con precio y coste en este periodo</td></tr>`;
+  const stuckTotal = d.stuck.reduce((s,x)=>s+x.value,0);
+  return `
+  <div class="panel" id="buyAdvice">
+    <h2>Qué me conviene comprar</h2>
+    <div class="sub" style="margin-bottom:12px;">Ordenado por lo que te ha dejado de verdad cada perfume: ganancia por unidad × unidades vendidas. Los de la lista negra van al final.</div>
+    <div style="display:flex;gap:12px;flex-wrap:wrap;margin-bottom:12px;">
+      <div class="field" style="margin:0;"><label>Ventas de</label><select id="ba_months">${opt(1,'Último mes',o.months)}${opt(3,'Últimos 3 meses',o.months)}${opt(6,'Últimos 6 meses',o.months)}${opt(12,'Último año',o.months)}</select></div>
+      <div class="field" style="margin:0;"><label>Comprar para cubrir</label><select id="ba_cover">${opt(1,'1 mes',o.cover)}${opt(2,'2 meses',o.cover)}${opt(3,'3 meses',o.cover)}</select></div>
+      <div class="field" style="margin:0;"><label>Ordenar por</label><select id="ba_sort">${opt('gain','Ganancia total',o.sort)}${opt('qty','Unidades vendidas',o.sort)}${opt('unit','Ganancia por unidad',o.sort)}</select></div>
+    </div>
+    <div style="font-size:13px;margin-bottom:10px;">${buy.length?`Conviene comprar <strong>${buy.length}</strong> perfumes: <strong>${buy.reduce((s,r)=>s+r.need,0)}</strong> unidades, unos <strong>${fmtMoney(buy.reduce((s,r)=>s+r.need*r.p.cost,0))}</strong> a tu coste actual.`:'Ahora mismo no hay compras recomendadas.'}</div>
+    ${d.short?`<div class="sub" style="margin-bottom:10px;">Solo hay ventas registradas desde el ${fmtDate(d.start)}: el ritmo se calcula con ese tiempo.</div>`:''}
+    <div style="overflow-x:auto;"><table><thead><tr><th class="num">#</th><th>Perfume</th><th class="num">Vendidas</th><th class="num">Ganancia/ud.</th><th class="num">Ganancia total</th><th class="num">Stock</th><th class="num" title="Unidades en pedidos de clientes pendientes">Pedidos</th><th class="num">Te dura</th><th class="num">Comprar</th><th>Consejo</th></tr></thead><tbody>${body}</tbody></table></div>
+    ${d.rows.length>20?`<button class="btn btn-secondary btn-sm" id="ba_all" style="margin-top:10px;">${o.all?'Ver solo los 20 primeros':'Ver los '+d.rows.length}</button>`:''}
+    ${d.noCost.length?`<div class="sub" style="margin-top:10px;color:var(--critical);">${d.noCost.length} perfumes vendidos no salen porque tienen el coste a 0: ${esc(d.noCost.slice(0,8).map(p=>p.name).join(' · '))}${d.noCost.length>8?' …':''}</div>`:''}
+    <div class="sub" style="margin-top:8px;">La ganancia usa tu coste actual. No cuentan mermas, ajustes, uso interno, devoluciones ni minitallas. Los filtros de categoría, marca, producto y precio de arriba también se aplican; las fechas, no.</div>
+    <h2 style="margin-top:22px;">Dinero parado</h2>
+    <div class="sub" style="margin-bottom:10px;">${d.stuck.length?`<strong>${fmtMoney(stuckTotal)}</strong> a coste en ${d.stuck.length} perfumes con stock que no se han vendido ni repuesto en este periodo.${d.stuck.length>10?' Estos son los 10 con más dinero:':''}`:'No tienes perfumes parados en este periodo.'}</div>
+    ${d.stuck.length?`<div style="overflow-x:auto;"><table><thead><tr><th>Perfume</th><th class="num">Stock</th><th class="num">Dinero a coste</th></tr></thead><tbody>${d.stuck.slice(0,10).map(x=>`<tr><td>${esc(x.p.name)}</td><td class="num">${x.stock}</td><td class="num">${fmtMoney(x.value)}</td></tr>`).join('')}</tbody></table></div>`:''}
+  </div>`;
+}
 function renderStatistics(){
   const f = state.stats;
   const cats = statsCategories();
@@ -904,6 +988,8 @@ function renderStatistics(){
     <div class="card"><div class="label">Ticket medio</div><div class="value">${fmtMoney(avgTicket)}</div></div>
   </div>
 
+  ${buyAdviceHtml()}
+
   <div class="panel">
     <h2>Ventas vs. compras por mes</h2>
     <div class="chart-legend">
@@ -948,7 +1034,7 @@ function filteredSortedProducts(){
   let list = DB.products.filter(p=> matchesSearch(p.name+' '+p.sku+' '+eansText(p)+' '+p.category+' '+(p.brand||'')+' '+(p.talla||'')+' '+(p.color||'')+' '+productTypeOf(p), state.search));
   if(state.productsType) list = list.filter(p=>typeMatches(p, state.productsType));
   if(state.productsFrasco) list = list.filter(p=> isMinitalla(p) && (state.productsFrasco==='si' ? hasFrasco(p) : !hasFrasco(p)));
-  if(state.productsNoBuy) list = list.filter(p=> state.productsNoBuy==='solo' ? isNoBuy(p) : !isNoBuy(p));
+  if(state.productsNoBuy) list = list.filter({ solo:isNoBuy, auto:isNoBuyAuto, manual:isNoBuyManual }[state.productsNoBuy] || (p=>!isNoBuy(p)));
   if(state.stockValueFilter!==null) list = list.filter(p=>state.stockValueFilter.includes(p.stock));
   list = applyProductSort(list, state.productsSort);
   return list;
@@ -1011,6 +1097,7 @@ function renderProducts(){
       ${typeFilterSelectHtml('typeFilterProducts', state.productsType)}
       ${frascoFilterSelectHtml()}
       ${noBuyFilterSelectHtml()}
+      <button class="btn btn-secondary" id="noBuyLimitBtn" title="Lista negra automática: diferencia mínima entre tu coste y la tienda más barata">${noBuyLimitBtnText()}</button>
       <button class="btn btn-secondary" id="bulkFrascoBtn" title="Marcar Sí o No en todos los productos que se ven ahora en la lista">Marcar frasco…</button>
       <button class="btn btn-secondary" id="importFrascosBtn" title="Marca Frasco = Sí en los artículos cuyos códigos vienen en un archivo .txt">Importar frascos (.txt)</button>
       <button class="btn btn-secondary" id="bulkTypeBtn" title="Asignar un tipo a varios productos a la vez">Asignar tipo…</button>
@@ -1092,8 +1179,8 @@ function productForm(p){
     <div class="field"><label>Enlace de Druni</label><input id="f_shopurl_druni" value="${esc((shopOf(p,'druni')||{}).u||'')}" placeholder="https://www.druni.es/…" autocomplete="off"></div>
   </div>
   <div class="field-row">
-    <div class="field"><label>Lista negra (no volver a comprar)</label><select id="f_noBuy"><option value="no" ${isNoBuy(p)?'':'selected'}>No</option><option value="si" ${isNoBuy(p)?'selected':''}>Sí, no comprar</option></select></div>
-    <div class="field" id="f_noBuy_wrap" style="${isNoBuy(p)?'':'display:none;'}"><label>Motivo (opcional)${isNoBuy(p)&&p.noBuyDate?' · marcado el '+fmtDate(p.noBuyDate):''}</label><input id="f_noBuyReason" value="${esc(p.noBuyReason||'')}" placeholder="Ej. Margen muy bajo" autocomplete="off"></div>
+    <div class="field"><label>Lista negra (no volver a comprar)</label><select id="f_noBuy"><option value="no">Según el margen mínimo${isNoBuyAuto(p)?' (ahora: no comprar)':''}</option><option value="si" ${isNoBuyManual(p)?'selected':''}>Sí, no comprar</option><option value="permitir" ${!isNoBuyManual(p)&&p.noBuyAllow===true?'selected':''}>Permitir siempre, aunque tenga poco margen</option></select></div>
+    <div class="field" id="f_noBuy_wrap" style="${isNoBuyManual(p)?'':'display:none;'}"><label>Motivo (opcional)${isNoBuyManual(p)&&p.noBuyDate?' · marcado el '+fmtDate(p.noBuyDate):''}</label><input id="f_noBuyReason" value="${esc(p.noBuyReason||'')}" placeholder="Ej. Margen muy bajo" autocomplete="off"></div>
   </div>
   <div class="field-row">
     <div class="field"><label>Stock actual</label><input id="f_stock" type="number" value="${p.stock}"></div>
@@ -1205,9 +1292,10 @@ function openProductModal(id){
     data.eans = eanList.slice(1);
     const today = new Date().toISOString().slice(0,10);
     data.noBuy = document.getElementById('f_noBuy').value==='si';
+    data.noBuyAllow = document.getElementById('f_noBuy').value==='permitir';
     data.noBuyReason = data.noBuy ? document.getElementById('f_noBuyReason').value.trim() : '';
     data.shops = shopsFromForm(existing, today);
-    data.noBuyDate = data.noBuy ? ((isNoBuy(existing) && existing.noBuyDate) || today) : '';
+    data.noBuyDate = data.noBuy ? ((isNoBuyManual(existing) && existing.noBuyDate) || today) : '';
     if(existing){
       if(data.price !== existing.price) DB.priceHistory.push({ id: uid('ph'), productId: existing.id, date: today, field:'price', oldValue: existing.price, newValue: data.price });
       if(data.priceWholesale !== (existing.priceWholesale||0)) DB.priceHistory.push({ id: uid('ph'), productId: existing.id, date: today, field:'priceWholesale', oldValue: existing.priceWholesale||0, newValue: data.priceWholesale });
@@ -1835,7 +1923,7 @@ function openImportItemsIntoBatch(){
         let skipNoBuy = new Set();
         if(batchDraft.type==='in'){
           const blocked = [...new Set(parsedRows.map(r=>findProductByCode(r.articulo)).filter(p=>p && isNoBuy(p) && !batchDraft.items.some(it=>it.productId===p.id)))];
-          if(blocked.length && !confirm(blocked.length+' artículo(s) de este archivo están en tu lista negra (no volver a comprar):\n\n'+blocked.slice(0,12).map(p=>'• '+p.name+(p.noBuyReason?' ('+p.noBuyReason+')':'')).join('\n')+(blocked.length>12?'\n… y '+(blocked.length-12)+' más':'')+'\n\nAceptar = añadirlos igualmente\nCancelar = dejarlos fuera y añadir el resto')) skipNoBuy = new Set(blocked.map(p=>p.id));
+          if(blocked.length && !confirm(blocked.length+' artículo(s) de este archivo están en tu lista negra (no volver a comprar):\n\n'+blocked.slice(0,12).map(p=>'• '+p.name+(noBuyWhy(p)?' ('+noBuyWhy(p)+')':'')).join('\n')+(blocked.length>12?'\n… y '+(blocked.length-12)+' más':'')+'\n\nAceptar = añadirlos igualmente\nCancelar = dejarlos fuera y añadir el resto')) skipNoBuy = new Set(blocked.map(p=>p.id));
         }
         parsedRows.forEach(r=>{
           const p = findProductByCode(r.articulo);
@@ -2633,6 +2721,8 @@ function shopCellHtml(p){
     return `<div style="white-space:nowrap;font-size:12px;${old||x.o?'opacity:.55;':''}${x.p===min?'font-weight:700;':''}" title="${esc(tip)}">${k.short} ${u?`<a href="${esc(u)}" target="_blank" rel="noopener noreferrer" style="color:inherit;">${txt}</a>`:txt}</div>`;
   });
   if(!lines.length) return '<span class="sub">—</span>';
+  const gap = shopGap(p);
+  if(gap!==null) lines.push(`<div style="white-space:nowrap;font-size:12px;${gap<Math.max(noBuyMinGap(),0.01)?'color:var(--critical);':''}" title="Tienda más barata menos tu coste">Dif. ${fmtMoney(gap)}</div>`);
   const all = SHOPS.map(k=>shopOf(p,k.id)).filter(x=>x&&!x.o).map(x=>x.p);
   if(all.length && p.priceWholesale>0 && p.priceWholesale>=Math.min(...all)) lines.push('<span class="badge badge-warning" title="Tu precio mayorista es igual o más alto que el de alguna tienda">Mayorista ≥ tienda</span>');
   return lines.join('');
@@ -2717,17 +2807,64 @@ function openImportShopsModal(){
 }
 
 /* ===================== LISTA NEGRA (no volver a comprar) Y MARGEN ===================== */
-// Es solo una marca (vale para cualquier tipo de artículo): no cambia stock ni precios, ni impide vender lo que quede.
-function isNoBuy(p){ return !!(p && p.noBuy===true); }
+// Dos formas de entrar: a mano (p.noBuy) o por el límite general (DB.company.noBuyMinGap, en euros; 0 = desactivado).
+// La del límite se calcula al momento, no se guarda en el artículo. p.noBuyAllow = excepción: el límite no lo marca.
+// Solo avisa: no cambia stock ni precios, ni impide vender lo que quede.
+function noBuyMinGap(){ return Number(DB.company.noBuyMinGap)||0; }
+function shopGap(p){ // tienda más barata − coste; null si falta alguno de los dos datos
+  const c = Number(p && p.cost)||0, t = p ? cheapestShop(p) : null;
+  return (c>0 && t!==null) ? Math.round((t-c)*100)/100 : null;
+}
+function isUnderGap(p, min){ const g = shopGap(p); return min>0 && g!==null && g<min; }
+function isNoBuyManual(p){ return !!(p && p.noBuy===true); }
+function isNoBuyAuto(p){ return !!p && !isNoBuyManual(p) && p.noBuyAllow!==true && isUnderGap(p, noBuyMinGap()); }
+function isNoBuy(p){ return isNoBuyManual(p) || isNoBuyAuto(p); }
+function noBuyWhy(p){
+  if(isNoBuyManual(p)) return p.noBuyReason||'';
+  return isNoBuyAuto(p) ? 'Margen bajo: '+fmtMoney(shopGap(p))+' de diferencia con la tienda más barata (tu mínimo es '+fmtMoney(noBuyMinGap())+')' : '';
+}
 function noBuyTitle(p){
-  if(!isNoBuy(p)) return 'Pulsa para marcarlo como "No comprar"';
-  return 'En la lista negra'+(p.noBuyDate?' desde el '+fmtDate(p.noBuyDate):'')+(p.noBuyReason?': '+p.noBuyReason:'')+'. Pulsa para quitarlo.';
+  if(isNoBuyManual(p)) return 'En la lista negra, marcado por ti'+(p.noBuyDate?' el '+fmtDate(p.noBuyDate):'')+(p.noBuyReason?': '+p.noBuyReason:'')+'. Pulsa para quitarlo.';
+  if(isNoBuyAuto(p)) return noBuyWhy(p)+'. Pulsa para permitirlo.';
+  if(p.noBuyAllow===true && isUnderGap(p, noBuyMinGap())) return 'Permitido por ti aunque no llega al margen mínimo. Pulsa para quitar el permiso.';
+  return 'Pulsa para marcarlo como "No comprar"';
+}
+function noBuyLabel(p){
+  return isNoBuyManual(p) ? 'No comprar' : isNoBuyAuto(p) ? 'Margen bajo' : (p.noBuyAllow===true && isUnderGap(p, noBuyMinGap())) ? 'Permitido' : 'Marcar';
 }
 function noBuyBadgeHtml(p){
-  const on = isNoBuy(p);
-  return `<button type="button" class="badge ${on?'badge-critical':'badge-muted'}" data-toggle-nobuy="${p.id}" title="${esc(noBuyTitle(p))}" style="border:0;cursor:pointer;font-family:inherit;white-space:nowrap;">${on?'No comprar':'Marcar'}</button>`;
+  return `<button type="button" class="badge ${isNoBuy(p)?'badge-critical':'badge-muted'}" data-toggle-nobuy="${p.id}" title="${esc(noBuyTitle(p))}" style="border:0;cursor:pointer;font-family:inherit;white-space:nowrap;">${noBuyLabel(p)}</button>`;
 }
-function noBuyTagHtml(p){ return isNoBuy(p) ? ` <span class="badge badge-critical" title="${esc(p.noBuyReason||'Lista negra')}">No comprar</span>` : ''; }
+function noBuyTagHtml(p){ return isNoBuy(p) ? ` <span class="badge badge-critical" title="${esc(noBuyWhy(p)||'Lista negra')}">No comprar</span>` : ''; }
+function noBuyLimitBtnText(){ return noBuyMinGap()>0 ? 'Margen mínimo: '+fmtMoney(noBuyMinGap()) : 'Margen mínimo: sin límite'; }
+function openNoBuyLimitModal(){
+  const cur = noBuyMinGap();
+  openModal('Lista negra automática por margen', `
+    <p style="font-size:13px;color:var(--ink-2);margin-top:0;">Diferencia mínima entre tu <strong>coste</strong> y el precio de la <strong>tienda más barata</strong> (Primor, Druni o Primor Canarias). Los artículos con menos diferencia pasan a la lista negra.</p>
+    <div class="field"><label>Diferencia mínima (${esc(DB.company.currency)})</label>
+      <div style="display:flex;gap:8px;"><button type="button" class="btn btn-secondary" id="nbl_minus" aria-label="Bajar 1">−</button>
+      <input id="nbl_gap" type="number" inputmode="decimal" min="0" step="0.01" value="${cur||20}" style="text-align:center;">
+      <button type="button" class="btn btn-secondary" id="nbl_plus" aria-label="Subir 1">+</button></div></div>
+    <div id="nbl_preview"></div>
+    <div class="modal-actions">${cur?'<button class="btn btn-secondary" id="nbl_off">Quitar límite</button>':''}<button class="btn btn-secondary" id="cancelBtn">Cancelar</button><button class="btn btn-primary" id="nbl_save">Guardar</button></div>`);
+  const inp = document.getElementById('nbl_gap');
+  const val = ()=>Math.max(0, Math.round((parseFloat(String(inp.value).replace(',','.'))||0)*100)/100);
+  const paint = ()=>{
+    const m = val(), can = DB.products.filter(p=>shopGap(p)!==null);
+    const hit = can.filter(p=>p.noBuyAllow!==true && !isNoBuyManual(p) && isUnderGap(p,m)).sort((a,b)=>shopGap(a)-shopGap(b));
+    document.getElementById('nbl_preview').innerHTML = `<div style="font-size:13px;"><strong>${hit.length}</strong> de ${can.length} artículos entrarían por margen${hit.length?` · <strong>${hit.filter(p=>p.stock>0).length}</strong> con stock`:''}</div>
+      ${hit.length?`<div style="max-height:220px;overflow:auto;border:1px solid var(--border);border-radius:8px;padding:8px 10px;margin-top:6px;font-size:12.5px;">${hit.slice(0,100).map(p=>`<div style="padding:2px 0;">${esc(p.name)} · coste ${fmtMoney(p.cost)} · tienda ${fmtMoney(cheapestShop(p))} · <strong>${fmtMoney(shopGap(p))}</strong></div>`).join('')}${hit.length>100?`<div class="sub">… y ${hit.length-100} más</div>`:''}</div>`:''}
+      <div class="sub" style="font-size:12px;margin-top:6px;">${DB.products.length-can.length} artículos no se pueden calcular: les falta el coste o el precio de tienda.</div>`;
+  };
+  const step = d=>{ inp.value = Math.max(0, val()+d); paint(); };
+  inp.addEventListener('input', paint); paint();
+  document.getElementById('nbl_minus').addEventListener('click', ()=>step(-1));
+  document.getElementById('nbl_plus').addEventListener('click', ()=>step(1));
+  document.getElementById('cancelBtn').addEventListener('click', closeModal);
+  const save = v=>{ DB.company.noBuyMinGap = v; closeModal(); render(); if(typeof scheduleAutosave === 'function') scheduleAutosave(); toast(v>0?'Margen mínimo guardado: '+fmtMoney(v):'Límite de margen desactivado'); };
+  document.getElementById('nbl_save').addEventListener('click', ()=>save(val()));
+  const off = document.getElementById('nbl_off'); if(off) off.addEventListener('click', ()=>save(0));
+}
 function orderNoBuyTagHtml(o){
   // Solo en pedidos pendientes: también avisa si el artículo se marcó después de apuntarlo
   if(o.status==='served') return '';
@@ -2736,19 +2873,22 @@ function orderNoBuyTagHtml(o){
 }
 function noBuyFilterLabels(){
   const n = DB.products.filter(isNoBuy).length;
-  return ['Lista negra: todos', `Solo lista negra (${n})`, `Ocultar lista negra (${DB.products.length-n})`];
+  const a = DB.products.filter(isNoBuyAuto).length;
+  return ['Lista negra: todos', `Solo lista negra (${n})`, `· Por margen bajo (${a})`, `· Marcados a mano (${n-a})`, `Ocultar lista negra (${DB.products.length-n})`];
 }
 function noBuyFilterSelectHtml(){
   const l = noBuyFilterLabels(), cur = state.productsNoBuy;
   return `<select class="type-select" id="noBuyFilterProducts" title="Filtrar por lista negra (no volver a comprar)">
     <option value="">${l[0]}</option>
     <option value="solo" ${cur==='solo'?'selected':''}>${l[1]}</option>
-    <option value="ocultar" ${cur==='ocultar'?'selected':''}>${l[2]}</option>
+    <option value="auto" ${cur==='auto'?'selected':''}>${l[2]}</option>
+    <option value="manual" ${cur==='manual'?'selected':''}>${l[3]}</option>
+    <option value="ocultar" ${cur==='ocultar'?'selected':''}>${l[4]}</option>
   </select>`;
 }
 function confirmNoBuy(p, destino){
   if(!isNoBuy(p)) return true;
-  return confirm('⚠ "'+p.name+'" está en tu lista negra (no volver a comprar)'+(p.noBuyDate?' desde el '+fmtDate(p.noBuyDate):'')+'.'+(p.noBuyReason?'\nMotivo: '+p.noBuyReason:'')+'\n\n¿Añadirlo '+(destino||'a la entrada')+' igualmente?');
+  return confirm('⚠ "'+p.name+'" está en tu lista negra (no volver a comprar)'+(isNoBuyManual(p)&&p.noBuyDate?' desde el '+fmtDate(p.noBuyDate):'')+'.'+(noBuyWhy(p)?'\nMotivo: '+noBuyWhy(p):'')+'\n\n¿Añadirlo '+(destino||'a la entrada')+' igualmente?');
 }
 /* Margen sobre el precio mayorista, en %. null si falta el coste o el precio */
 function wholesaleMarginPct(p){
@@ -3843,7 +3983,7 @@ function exportProductsPDFWithPhotos(){
       <td style="vertical-align:middle;">${p.marketPrice?fmtMoney(p.marketPrice):'—'}</td>
       <td style="vertical-align:middle;white-space:nowrap;">${SHOPS.filter(k=>shopOf(p,k.id)).map(k=>k.name+': '+fmtMoney(shopOf(p,k.id).p)).join('<br>')||'—'}</td>
       <td style="vertical-align:middle;">${esc(st.label)}</td>
-      <td style="vertical-align:middle;">${isNoBuy(p)?'Sí'+(p.noBuyReason?' · '+esc(p.noBuyReason):''):''}</td>
+      <td style="vertical-align:middle;">${isNoBuy(p)?'Sí'+(noBuyWhy(p)?' · '+esc(noBuyWhy(p)):''):''}</td>
     </tr>`;
   }).join('');
   const body = `
@@ -3931,18 +4071,25 @@ function attachViewListeners(){
   // Marcar / quitar de la lista negra: se actualiza en el sitio para no perder la posición
   document.querySelectorAll('[data-toggle-nobuy]').forEach(b=>b.addEventListener('click', ()=>{
     const p = getProduct(b.dataset.toggleNobuy); if(!p) return;
-    if(isNoBuy(p)){
+    const under = isUnderGap(p, noBuyMinGap());
+    if(isNoBuyAuto(p)){
+      if(!confirm('"'+p.name+'" está en la lista negra por margen bajo ('+fmtMoney(shopGap(p))+' de diferencia; tu mínimo es '+fmtMoney(noBuyMinGap())+').\n\n¿Permitirlo de todas formas?')) return;
+      p.noBuyAllow = true;
+    } else if(p.noBuyAllow===true && under && !isNoBuyManual(p)){
+      p.noBuyAllow = false;
+    } else if(isNoBuyManual(p)){
       if(p.noBuyReason && !confirm('¿Quitar "'+p.name+'" de la lista negra? Se borrará el motivo: '+p.noBuyReason)) return;
       p.noBuy = false; p.noBuyReason = ''; p.noBuyDate = '';
     } else { p.noBuy = true; p.noBuyReason = ''; p.noBuyDate = new Date().toISOString().slice(0,10); }
     const on = isNoBuy(p);
-    b.textContent = on ? 'No comprar' : 'Marcar'; b.title = noBuyTitle(p);
+    b.textContent = noBuyLabel(p); b.title = noBuyTitle(p);
     b.classList.toggle('badge-critical', on); b.classList.toggle('badge-muted', !on);
     const sel = document.getElementById('noBuyFilterProducts');
     if(sel) noBuyFilterLabels().forEach((t,i)=>{ sel.options[i].textContent = t; });
-    toast(on ? 'Añadido a la lista negra' : 'Quitado de la lista negra');
+    toast(isNoBuyAuto(p) ? 'Sigue en la lista negra por margen bajo' : on ? 'Añadido a la lista negra' : under ? 'Permitido aunque tenga poco margen' : 'Quitado de la lista negra');
     if(typeof scheduleAutosave === 'function') scheduleAutosave();
   }));
+  const noBuyLimitBtn = document.getElementById('noBuyLimitBtn'); if(noBuyLimitBtn) noBuyLimitBtn.addEventListener('click', openNoBuyLimitModal);
   const importShopsBtn = document.getElementById('importShopsBtn'); if(importShopsBtn) importShopsBtn.addEventListener('click', openImportShopsModal);
   const importFrascosBtn = document.getElementById('importFrascosBtn'); if(importFrascosBtn) importFrascosBtn.addEventListener('click', openImportFrascosModal);
   const bulkFrascoBtn = document.getElementById('bulkFrascoBtn'); if(bulkFrascoBtn) bulkFrascoBtn.addEventListener('click', openBulkFrascoModal);
@@ -4012,6 +4159,8 @@ function attachViewListeners(){
   const stProd = document.getElementById('st_productId'); if(stProd) stProd.addEventListener('change', e=>{ state.stats.productId = e.target.value; render(); });
   const stPriceMin = document.getElementById('st_priceMin'); if(stPriceMin) stPriceMin.addEventListener('input', e=>{ const c=getCursor(e.target); state.stats.priceMin = e.target.value; render(); restoreCursor(document.getElementById('st_priceMin'), c); });
   const stPriceMax = document.getElementById('st_priceMax'); if(stPriceMax) stPriceMax.addEventListener('input', e=>{ const c=getCursor(e.target); state.stats.priceMax = e.target.value; render(); restoreCursor(document.getElementById('st_priceMax'), c); });
+  [['ba_months','months',Number],['ba_cover','cover',Number],['ba_sort','sort',String]].forEach(([id,k,t])=>{ const el = document.getElementById(id); if(el) el.addEventListener('change', e=>{ state.buyAdvice[k] = t(e.target.value); render(); }); });
+  const baAll = document.getElementById('ba_all'); if(baAll) baAll.addEventListener('click', ()=>{ state.buyAdvice.all = !state.buyAdvice.all; render(); });
   const stClear = document.getElementById('st_clearBtn'); if(stClear) stClear.addEventListener('click', ()=>{ state.stats = { dateFrom:'', dateTo:'', category:'', productId:'', brand:'', priceMin:'', priceMax:'' }; render(); });
   const imp2 = document.getElementById('importBtn2'); if(imp2) imp2.addEventListener('click', ()=>document.getElementById('importFile').click());
   const reset = document.getElementById('resetBtn'); if(reset) reset.addEventListener('click', ()=>{
